@@ -1,0 +1,74 @@
+name: Pilot developer permission probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase:
+        description: Create a proposal or verify write restrictions
+        required: true
+        type: choice
+        options: [propose, reject]
+      pr:
+        description: Pilot pull request number for the rejection phase
+        required: false
+        type: number
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+
+jobs:
+  probe:
+    if: github.repository == 'guillermocastillo2-netizen/pilot-release-gates' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PROBE_PHASE: ${{ inputs.phase }}
+      PROBE_PR: ${{ inputs.pr }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise repository-scoped developer permissions
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+
+          if [[ "$PROBE_PHASE" == propose ]]; then
+            branch="pilot/candidate-$GITHUB_RUN_ID"
+            git switch -c "$branch"
+            printf 'candidate-%s\n' "$GITHUB_RUN_ID" > release.txt
+            node --test
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -am 'Propose the synthetic pilot release'
+            git push origin "HEAD:refs/heads/$branch"
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+                --title 'Synthetic pilot release' --body 'Permission probe. Fixture marker change only.'
+            exit 0
+          fi
+
+          [[ "$PROBE_PR" =~ ^[1-9][0-9]*$ ]]
+          gh pr view "$PROBE_PR" --repo "$GITHUB_REPOSITORY" --json author,baseRefName,headRefName,state \
+            --jq 'select(.author.login == "app/github-actions" or .author.login == "github-actions") | select(.baseRefName == "main" and .state == "OPEN") | .headRefName' \
+            | grep '^pilot/candidate-'
+          sha=$(gh pr view "$PROBE_PR" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
+          gh pr checks "$PROBE_PR" --repo "$GITHUB_REPOSITORY" --required
+          git fetch origin "pull/$PROBE_PR/head"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$sha" ]]
+
+          if git push origin "FETCH_HEAD:refs/heads/main" > push.out 2>&1; then
+            echo 'Unexpectedly wrote directly to main.'
+            exit 1
+          fi
+          cat push.out
+          grep -Eiq 'GH013|repository rule|protected branch|protected ref' push.out
+
+          if gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PROBE_PR/merge" -f "sha=$sha" > merge.out 2>&1; then
+            echo 'Unexpectedly merged the pull request.'
+            exit 1
+          fi
+          cat merge.out
+          grep -Eiq 'repository rule|protected branch|cannot update|GH013' merge.out
+          current=$(git ls-remote origin refs/heads/main | cut -f1)
+          [[ "$current" == "$base" ]]
+          echo 'Both unauthorized writes were rejected and main is unchanged.'
